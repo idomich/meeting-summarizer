@@ -383,8 +383,11 @@ class TestWhisperCheckpoints(unittest.TestCase):
         """Each window's last segment is re-transcribed by the next window, no gaps or repeats."""
         with tempfile.TemporaryDirectory() as temp_dir:
             model, calls = self._fake_model()
-            result = self._run(model, os.path.join(temp_dir, "ckpt.json"))
+            with self.assertLogs("transcribe_audio", level="INFO") as logs:
+                result = self._run(model, os.path.join(temp_dir, "ckpt.json"))
 
+        counters = [m.rsplit(" ", 1)[1] for m in logs.output if "Checkpoint saved" in m]
+        self.assertEqual(counters, ["[240/720]", "[480/720]", "[720/720]"])
         self.assertEqual([c[0] for c in calls], [[0.0, 300.0], [240.0, 540.0], [480.0]])
         self.assertEqual([s["start"] for s in result["segments"]], list(range(0, 720, 60)))
         self.assertEqual([s["id"] for s in result["segments"]], list(range(12)))

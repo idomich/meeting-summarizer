@@ -48,17 +48,27 @@ cd /Users/ido.michealovich/Documents/GitHub/meeting-summarizer && \
 Quote the path — recording filenames routinely contain spaces and parentheses
 (e.g. `qfh-uvez-wpb (2026-07-12 16_03 GMT+3).mp4`).
 
-Run it in the **background** and redirect output to a log. Transcription is the long pole
-(see timing below), so a foreground call will look hung. Start it **detached**
-(`nohup … > <log> 2>&1 < /dev/null & disown`): a background shell's children die when the Claude
-session restarts, and a 45-minute recording outlives many sessions.
+Transcription is the long pole (see timing below), so start it as a **detached jobq job**. A
+background shell's children die when the Claude session restarts, and a 45-minute recording
+outlives many sessions; `--detach` survives that:
 
-**Resume.** The default Whisper path transcribes in 5-minute windows and saves a checkpoint after
-each one to `<recording basename>_whisper_checkpoint.json` next to the recording. If a run is
-killed, rerun the **same command**: it logs `Resuming Whisper transcription at …` and continues
-from the last saved window. The checkpoint is deleted once the final Markdown is written. A
-checkpoint made with another model, language or `--max-duration` is ignored, and that run starts
-over. `--multiprocessing` and `--engine gemini` do not checkpoint.
+```bash
+cd /Users/ido.michealovich/Documents/GitHub/meeting-summarizer && \
+  jobq run --detach --mem 5 --steps 1 --name "<short meeting name>" --log "<scratchpad>/<name>.log" -- \
+  /opt/anaconda3/envs/meeting-summarizer/bin/python transcribe_audio.py "<path-to-file>"
+```
+
+Then run `jobq wait "<short meeting name>"` with `run_in_background` to be told when it ends
+(a detached job tells no session). `jobq status` shows a 0-100% bar: after each 5-minute window
+the script logs `Checkpoint saved: … transcribed [<seconds done>/<total seconds>]`, which jobq reads.
+The bar reaches 100% when Whisper ends; the `claude` clean-up and summary (a few minutes) run after it.
+
+**Resume.** The default Whisper path saves a checkpoint after each 5-minute window to
+`<recording basename>_whisper_checkpoint.json` next to the recording. If a run is killed,
+`jobq requeue <id>` (or the same command again) logs `Resuming Whisper transcription at …` and
+continues from the last saved window. The checkpoint is deleted once the final Markdown is
+written. A checkpoint made with another model, language or `--max-duration` is ignored, and that
+run starts over. `--multiprocessing` and `--engine gemini` do not checkpoint or print a counter.
 
 ### Useful flags (add only when the user asks)
 

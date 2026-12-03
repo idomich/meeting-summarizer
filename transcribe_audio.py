@@ -1567,7 +1567,7 @@ def _transcribe_with_checkpoints(
         _save_whisper_checkpoint(checkpoint_path, key, segments, start)
         logger.info(
             f"Checkpoint saved: {format_duration(start)} of "
-            f"{format_duration(duration)} transcribed"
+            f"{format_duration(duration)} transcribed [{round(start)}/{round(duration)}]"
         )
     segments = [{**segment, "id": i} for i, segment in enumerate(segments)]
     return {
