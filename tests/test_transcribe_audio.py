@@ -9,6 +9,7 @@ Tests key functionality including:
 - Mock tests for external dependencies (Claude CLI, Whisper)
 """
 
+import json
 import logging
 import os
 import sys
@@ -287,11 +288,22 @@ class TestErrorHandling(unittest.TestCase):
 
     @patch("transcribe_audio.os.path.exists", return_value=True)
     @patch("transcribe_audio.os.path.getsize", return_value=1000)  # Mock file size
+    @patch("transcribe_audio._save_whisper_checkpoint")
+    @patch("transcribe_audio._load_whisper_checkpoint", return_value=([], 0.0))
+    @patch("transcribe_audio.whisper.load_audio", return_value=range(16000))
     @patch("transcribe_audio.whisper.load_model")
     @patch("transcribe_audio.trim_silence_from_audio")
     @patch("transcribe_audio.detect_audio_language")
     def test_transcribe_audio_basic_flow(
-        self, mock_detect_lang, mock_trim, mock_load_model, mock_getsize, mock_exists
+        self,
+        mock_detect_lang,
+        mock_trim,
+        mock_load_model,
+        mock_load_audio,
+        mock_load_checkpoint,
+        mock_save_checkpoint,
+        mock_getsize,
+        mock_exists,
     ):
         """Test basic transcribe_audio flow with mocked dependencies"""
         # Setup mocks
@@ -332,6 +344,77 @@ class TestErrorHandling(unittest.TestCase):
 
                 # Check that we got expected results
                 self.assertIn("test", result_text)
+
+
+class TestWhisperCheckpoints(unittest.TestCase):
+    """Windowed Whisper transcription saves progress and resumes from it"""
+
+    AUDIO = range(720 * 16000)
+    PARAMS = {"language": "he", "verbose": False}
+
+    @staticmethod
+    def _fake_model(fail_on_call=None):
+        calls = []
+
+        def transcribe(audio, clip_timestamps, initial_prompt, **params):
+            calls.append((list(clip_timestamps), initial_prompt))
+            if len(calls) == fail_on_call:
+                raise KeyboardInterrupt
+            start = clip_timestamps[0]
+            end = clip_timestamps[1] if len(clip_timestamps) > 1 else len(audio) / 16000
+            return {
+                "segments": [
+                    {"id": 0, "start": float(s), "end": float(s + 60), "text": f" t{s}"}
+                    for s in range(int(start), int(end), 60)
+                ]
+            }
+
+        model = Mock()
+        model.transcribe.side_effect = transcribe
+        return model, calls
+
+    def _run(self, model, checkpoint_path):
+        with patch("transcribe_audio.whisper.load_audio", return_value=self.AUDIO):
+            return transcribe_audio._transcribe_with_checkpoints(
+                model, "large-v3-turbo", "audio.mp3", self.PARAMS, checkpoint_path
+            )
+
+    def test_fresh_run_redoes_each_window_boundary_segment(self):
+        """Each window's last segment is re-transcribed by the next window, no gaps or repeats."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model, calls = self._fake_model()
+            result = self._run(model, os.path.join(temp_dir, "ckpt.json"))
+
+        self.assertEqual([c[0] for c in calls], [[0.0, 300.0], [240.0, 540.0], [480.0]])
+        self.assertEqual([s["start"] for s in result["segments"]], list(range(0, 720, 60)))
+        self.assertEqual([s["id"] for s in result["segments"]], list(range(12)))
+        self.assertEqual(result["language"], "he")
+
+    def test_killed_run_resumes_from_checkpoint(self):
+        """A run killed in window 2 resumes at window 2 with the saved text as prompt."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = os.path.join(temp_dir, "ckpt.json")
+            killed_model, _ = self._fake_model(fail_on_call=2)
+            with self.assertRaises(KeyboardInterrupt):
+                self._run(killed_model, checkpoint_path)
+
+            model, calls = self._fake_model()
+            result = self._run(model, checkpoint_path)
+
+        self.assertEqual([c[0] for c in calls], [[240.0, 540.0], [480.0]])
+        self.assertEqual(calls[0][1], "t0 t60 t120 t180")
+        self.assertEqual([s["start"] for s in result["segments"]], list(range(0, 720, 60)))
+
+    def test_checkpoint_from_other_settings_is_ignored(self):
+        """A checkpoint saved with another model starts the transcription over."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint_path = os.path.join(temp_dir, "ckpt.json")
+            with open(checkpoint_path, "w", encoding="utf-8") as f:
+                json.dump({"key": {"model": "tiny"}, "segments": [], "next_start": 600.0}, f)
+            model, calls = self._fake_model()
+            self._run(model, checkpoint_path)
+
+        self.assertEqual(calls[0][0], [0.0, 300.0])
 
 
 def assertSystemExit(self):

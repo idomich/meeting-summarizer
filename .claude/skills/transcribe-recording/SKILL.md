@@ -49,7 +49,16 @@ Quote the path — recording filenames routinely contain spaces and parentheses
 (e.g. `qfh-uvez-wpb (2026-07-12 16_03 GMT+3).mp4`).
 
 Run it in the **background** and redirect output to a log. Transcription is the long pole
-(see timing below), so a foreground call will look hung.
+(see timing below), so a foreground call will look hung. Start it **detached**
+(`nohup … > <log> 2>&1 < /dev/null & disown`): a background shell's children die when the Claude
+session restarts, and a 45-minute recording outlives many sessions.
+
+**Resume.** The default Whisper path transcribes in 5-minute windows and saves a checkpoint after
+each one to `<recording basename>_whisper_checkpoint.json` next to the recording. If a run is
+killed, rerun the **same command**: it logs `Resuming Whisper transcription at …` and continues
+from the last saved window. The checkpoint is deleted once the final Markdown is written. A
+checkpoint made with another model, language or `--max-duration` is ignored, and that run starts
+over. `--multiprocessing` and `--engine gemini` do not checkpoint.
 
 ### Useful flags (add only when the user asks)
 

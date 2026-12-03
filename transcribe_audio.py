@@ -63,6 +63,8 @@ AUDIO_BITRATE = "64k"  # ample for 16 kHz mono speech
 # Chunking configuration for streaming transcription
 MIN_FILE_SIZE_FOR_CHUNKING_MB = 10  # Minimum file size to trigger chunking (MB)
 CHUNK_OVERLAP_SECONDS = 2  # Overlap between chunks to avoid missing words
+WHISPER_CHECKPOINT_WINDOW_SECONDS = 300
+WHISPER_RESUME_PROMPT_SEGMENTS = 5
 
 # Determine optimal number of parallel processes based on CPU cores
 # Cap at 8 to avoid excessive memory usage (each process loads a ~3-5GB Whisper model)
@@ -1503,11 +1505,84 @@ def write_transcription_markdown_file(
             f.write(summary_text)
 
 
+def whisper_checkpoint_path(source_file: str) -> str:
+    """Return the resume checkpoint path kept next to the source recording."""
+    return f"{os.path.splitext(source_file)[0]}_whisper_checkpoint.json"
+
+
+def _load_whisper_checkpoint(checkpoint_path: str, key: dict) -> tuple[list, float]:
+    if not os.path.exists(checkpoint_path):
+        return [], 0.0
+    with open(checkpoint_path, encoding="utf-8") as f:
+        checkpoint = json.load(f)
+    if checkpoint["key"] != key:
+        logger.warning(f"Ignoring checkpoint from a different run: {checkpoint_path}")
+        return [], 0.0
+    logger.info(
+        f"Resuming Whisper transcription at {format_duration(checkpoint['next_start'])} "
+        f"from {checkpoint_path}"
+    )
+    return checkpoint["segments"], checkpoint["next_start"]
+
+
+def _save_whisper_checkpoint(
+    checkpoint_path: str, key: dict, segments: list, next_start: float
+) -> None:
+    temp_path = f"{checkpoint_path}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {"key": key, "segments": segments, "next_start": next_start}, f, ensure_ascii=False
+        )
+    os.replace(temp_path, checkpoint_path)
+
+
+def _transcribe_with_checkpoints(
+    model, model_size: str, audio_file: str, transcribe_params: dict, checkpoint_path: str
+) -> dict:
+    """Transcribe in fixed windows, checkpointing after each so a killed run resumes there."""
+    audio = whisper.load_audio(audio_file)
+    duration = len(audio) / whisper.audio.SAMPLE_RATE
+    key = {"model": model_size, "params": transcribe_params, "samples": len(audio)}
+    segments, start = _load_whisper_checkpoint(checkpoint_path, key)
+    logger.info(f"Saving resume checkpoints to: {checkpoint_path}")
+    while start < duration:
+        end = start + WHISPER_CHECKPOINT_WINDOW_SECONDS
+        is_last_window = end >= duration
+        recent_text = "".join(s["text"] for s in segments[-WHISPER_RESUME_PROMPT_SEGMENTS:])
+        window_segments = model.transcribe(
+            audio,
+            clip_timestamps=[start] if is_last_window else [start, end],
+            initial_prompt=recent_text.strip() or None,
+            **transcribe_params,
+        )["segments"]
+        next_start = duration if is_last_window else end
+        if (
+            not is_last_window
+            and len(window_segments) > 1
+            and window_segments[-1]["start"] > start
+        ):
+            next_start = window_segments.pop()["start"]
+        segments.extend(window_segments)
+        start = next_start
+        _save_whisper_checkpoint(checkpoint_path, key, segments, start)
+        logger.info(
+            f"Checkpoint saved: {format_duration(start)} of "
+            f"{format_duration(duration)} transcribed"
+        )
+    segments = [{**segment, "id": i} for i, segment in enumerate(segments)]
+    return {
+        "text": "".join(s["text"] for s in segments),
+        "segments": segments,
+        "language": transcribe_params["language"],
+    }
+
+
 def _transcribe_with_whisper(
     *,
     audio_file_path: str,
     actual_audio_file: str,
     model_size: str,
+    checkpoint_path: str,
     language: str = None,
     max_duration_minutes: float = None,
     use_multiprocessing: bool = False,
@@ -1718,7 +1793,9 @@ def _transcribe_with_whisper(
 
         # Transcribe using the silence-trimmed audio file
         transcription_process_start = time.time()
-        result = model.transcribe(trimmed_audio_file, **transcribe_params)
+        result = _transcribe_with_checkpoints(
+            model, model_size, trimmed_audio_file, transcribe_params, checkpoint_path
+        )
         transcription_process_time = time.time() - transcription_process_start
 
     return {
@@ -1787,6 +1864,9 @@ def transcribe_audio(
     if not os.path.exists(audio_file_path):
         raise FileNotFoundError(f"Audio file not found: {audio_file_path}")
 
+    source_file = original_input_file if original_input_file else audio_file_path
+    checkpoint_path = whisper_checkpoint_path(source_file)
+
     # Process audio file with duration limit if specified
     temp_processed_file = None
     actual_audio_file = audio_file_path
@@ -1827,6 +1907,7 @@ def transcribe_audio(
                 audio_file_path=audio_file_path,
                 actual_audio_file=actual_audio_file,
                 model_size=model_size,
+                checkpoint_path=checkpoint_path,
                 language=language,
                 max_duration_minutes=max_duration_minutes,
                 use_multiprocessing=use_multiprocessing,
@@ -1847,12 +1928,10 @@ def transcribe_audio(
 
         # Resolve output path early so Whisper output can be persisted before optional LLM steps
         if output_file_path is None:
-            source_path = original_input_file if original_input_file else audio_file_path
-            base_name = os.path.splitext(source_path)[0]
+            base_name = os.path.splitext(source_file)[0]
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_file_path = f"{base_name}_transcription_{timestamp}.md"
 
-        source_file = original_input_file if original_input_file else audio_file_path
         if use_chunking:
             _chunk_files = temp_chunk_files
             _num_workers = num_workers
@@ -1929,6 +2008,7 @@ def transcribe_audio(
             summary_text=summary_text,
             engine=engine,
         )
+        Path(checkpoint_path).unlink(missing_ok=True)
 
         logger.info("Processing completed!")
         logger.info(f"Output saved to: {output_file_path}")
